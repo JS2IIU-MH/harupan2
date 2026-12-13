@@ -62,7 +62,7 @@ flutter build ios --release
 |------|------|
 | フレームワーク | Flutter |
 | 物体検出モデル | YOLOv8（ONNX） |
-| 推論エンジン | onnxruntime_flutter（オンデバイス推論） |
+| 推論エンジン | flutter_onnxruntime（公式 ONNX Runtime、オンデバイス推論、16KB ページ対応） |
 | 状態管理 | Riverpod |
 
 ---

@@ -1,15 +1,20 @@
-import 'dart:isolate';
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:onnxruntime/onnxruntime.dart';
+import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 
 import '../constants/app_constants.dart';
 import '../models/detection_result.dart';
 
 /// YOLOv8 モデルを使った物体検出サービス
+///
+/// 推論エンジンは flutter_onnxruntime（公式 ONNX Runtime の Android AAR を利用）。
+/// 旧 onnxruntime パッケージ（1.4.1）は同梱ネイティブライブラリが
+/// 16KB ページサイズ非対応のため置き換えた。
 class YoloService {
+  final OnnxRuntime _ort = OnnxRuntime();
   OrtSession? _session;
   bool _isInitialized = false;
 
@@ -19,25 +24,15 @@ class YoloService {
   Future<void> initialize() async {
     if (_isInitialized) return;
 
-    OrtEnv.instance.init();
+    final sessionOptions = OrtSessionOptions(intraOpNumThreads: 4);
 
-    // アセット読み込みを別 Isolate で実行し、メインスレッドをブロックしない
-    final rawAssetFile =
-        await rootBundle.load(AppConstants.modelAssetPath);
-    final bytes = await Isolate.run(() {
-      return rawAssetFile.buffer.asUint8List();
-    });
+    // セッション生成はネイティブ側で行われるため UI スレッドはブロックされない。
+    // アセットは一時ディレクトリに展開されてから読み込まれる。
+    _session = await _ort.createSessionFromAsset(
+      AppConstants.modelAssetPath,
+      options: sessionOptions,
+    );
 
-    final sessionOptions = OrtSessionOptions()
-      ..setIntraOpNumThreads(4)
-      ..setSessionGraphOptimizationLevel(GraphOptimizationLevel.ortEnableAll);
-
-    // OrtSession.fromBuffer は同期的で重い処理だが、ネイティブハンドルのため
-    // Isolate に移せない。UI が描画される猶予を与えてからセッションを生成する。
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-    _session = OrtSession.fromBuffer(bytes, sessionOptions);
-
-    sessionOptions.release();
     _isInitialized = true;
   }
 
@@ -49,64 +44,57 @@ class YoloService {
     Float32List inputData,
     LetterboxInfo letterbox,
   ) async {
-    if (!_isInitialized || _session == null) return [];
+    final session = _session;
+    if (!_isInitialized || session == null) return [];
 
-    final inputTensor = OrtValueTensor.createTensorWithDataList(
+    final inputTensor = await OrtValue.fromList(
       inputData,
       [1, 3, AppConstants.modelInputSize, AppConstants.modelInputSize],
     );
 
-    final runOptions = OrtRunOptions();
-    final inputs = {_session!.inputNames.first: inputTensor};
-
-    List<OrtValue?> outputs;
+    Map<String, OrtValue> outputs = const {};
     try {
-      final result = await _session!.runAsync(runOptions, inputs);
-      if (result == null || result.isEmpty) return [];
-      outputs = result;
-    } catch (_) {
-      // runAsync が使えない場合は同期版にフォールバック
-      final result = _session!.run(runOptions, inputs);
-      if (result.isEmpty) return [];
-      outputs = result;
+      outputs = await session.run({session.inputNames.first: inputTensor});
+      if (outputs.isEmpty) return [];
+
+      final outputTensor = outputs[session.outputNames.first] ?? outputs.values.first;
+      final outputShape = outputTensor.shape;
+      final outputData = await outputTensor.asFlattenedList();
+
+      // YOLOv8 出力をパースして DetectionResult に変換
+      final detections = _parseOutput(outputData, outputShape, letterbox);
+
+      debugPrint('[yolo] detections after NMS: ${detections.length}');
+
+      return detections;
+    } finally {
+      // リソース解放
+      await inputTensor.dispose();
+      for (final output in outputs.values) {
+        await output.dispose();
+      }
     }
-
-    final outputTensor = outputs.first as OrtValueTensor;
-    final outputData = outputTensor.value;
-
-    // YOLOv8 出力をパースして DetectionResult に変換
-    final detections = _parseOutput(outputData, letterbox);
-
-    debugPrint(
-      '[yolo] raw detections before NMS: ${detections.length}  '
-      'after NMS: ${_nms(List.from(detections)).length}',
-    );
-
-    // リソース解放
-    inputTensor.release();
-    runOptions.release();
-    for (final output in outputs) {
-      output?.release();
-    }
-
-    return detections;
   }
 
   /// YOLOv8 出力 [1, (4+numClasses), numBoxes] を解析
+  ///
+  /// [flat] は出力テンソルを 1 次元に並べたもの。
+  /// 要素 (feature f, box i) は flat[f * numBoxes + i] にある。
   List<DetectionResult> _parseOutput(
-    dynamic outputData,
+    List<dynamic> flat,
+    List<int> shape,
     LetterboxInfo letterbox,
   ) {
-    // outputData: List<List<List<double>>> shape [1, 10, 8400]
-    final List rawBatch = outputData as List;
-    final List rawFeatures = rawBatch[0] as List;
-
-    final int numFeatures = rawFeatures.length; // 10
+    // shape: [1, 10, 8400]
+    final int numFeatures = shape[1]; // 10
     final int numClasses = AppConstants.labels.length; // 6
-    final int numBoxes = (rawFeatures[0] as List).length; // 8400
+    final int numBoxes = shape[2]; // 8400
 
     assert(numFeatures == 4 + numClasses,
         'Model output features ($numFeatures) != 4 + $numClasses');
+
+    double at(int feature, int box) =>
+        (flat[feature * numBoxes + box] as num).toDouble();
 
     final List<DetectionResult> results = [];
     final int inputSize = AppConstants.modelInputSize;
@@ -114,16 +102,16 @@ class YoloService {
 
     for (int i = 0; i < numBoxes; i++) {
       // バウンディングボックス (model 座標系 0..640)
-      final double cx = (rawFeatures[0] as List)[i].toDouble();
-      final double cy = (rawFeatures[1] as List)[i].toDouble();
-      final double w = (rawFeatures[2] as List)[i].toDouble();
-      final double h = (rawFeatures[3] as List)[i].toDouble();
+      final double cx = at(0, i);
+      final double cy = at(1, i);
+      final double w = at(2, i);
+      final double h = at(3, i);
 
       // 最大クラスを検索
       double maxScore = 0;
       int maxClassIdx = 0;
       for (int c = 0; c < numClasses; c++) {
-        final double score = (rawFeatures[4 + c] as List)[i].toDouble();
+        final double score = at(4 + c, i);
         if (score > maxScore) {
           maxScore = score;
           maxClassIdx = c;
@@ -198,10 +186,15 @@ class YoloService {
   }
 
   /// リソースの解放
+  ///
+  /// Riverpod の onDispose から呼ばれるため同期メソッドのままにし、
+  /// セッションのクローズは待たずに実行する。
   void dispose() {
-    _session?.release();
+    final session = _session;
     _session = null;
     _isInitialized = false;
-    OrtEnv.instance.release();
+    if (session != null) {
+      unawaited(session.close());
+    }
   }
 }
